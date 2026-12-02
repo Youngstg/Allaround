@@ -1,16 +1,45 @@
-import { processPdfCompression } from '../utils/pdf-logic';
+import {
+  processPdfCompression,
+  buildHybridSandwichPdf,
+  HybridPageInput,
+} from '../utils/pdf-logic';
 
-export interface WorkerCompressionMessage {
-  id: string;
-  arrayBuffer: ArrayBuffer;
-  originalSize: number;
-  compressionMode: 'hybrid' | 'deflate';
-}
+export type WorkerCompressionMessage =
+  | {
+      id: string;
+      type?: 'deflate';
+      arrayBuffer: ArrayBuffer;
+      originalSize: number;
+      compressionMode?: 'hybrid' | 'deflate';
+    }
+  | {
+      id: string;
+      type: 'hybrid-assemble';
+      pagesData: HybridPageInput[];
+      originalBytes: Uint8Array;
+      originalSize: number;
+    };
 
 self.onmessage = async (e: MessageEvent<WorkerCompressionMessage>) => {
-  const { id, arrayBuffer, originalSize, compressionMode } = e.data;
+  const payload = e.data;
+  const { id } = payload;
+
   try {
-    const result = await processPdfCompression(arrayBuffer, originalSize, compressionMode);
+    if (payload.type === 'hybrid-assemble') {
+      const result = await buildHybridSandwichPdf(
+        payload.pagesData,
+        payload.originalBytes,
+        payload.originalSize
+      );
+      self.postMessage({ id, ...result });
+      return;
+    }
+
+    const result = await processPdfCompression(
+      payload.arrayBuffer,
+      payload.originalSize,
+      payload.compressionMode || 'deflate'
+    );
     self.postMessage({ id, ...result });
   } catch (err: any) {
     self.postMessage({
@@ -20,4 +49,3 @@ self.onmessage = async (e: MessageEvent<WorkerCompressionMessage>) => {
     });
   }
 };
-

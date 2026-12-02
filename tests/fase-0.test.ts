@@ -4,7 +4,8 @@ import path from 'path';
 import { PDFDocument } from 'pdf-lib';
 import { 
   validatePdfHeader, 
-  processPdfCompression, 
+  processPdfCompression,
+  buildHybridSandwichPdf,
   MAX_PDF_SIZE_BYTES 
 } from '../src/utils/pdf-logic';
 
@@ -130,6 +131,96 @@ describe('Fase 0: Validasi dan Logika Kompresi PDF', () => {
         // Berkas asli dikembalikan, tidak ada pembengkakan yang dipaksakan
         expect(result.compressedBytes?.length).toBe(fileBuf.length);
       }
+    });
+  });
+
+  // ==========================================
+  // 6. Hybrid Sandwich Engine & Real Deflate Compression
+  // ==========================================
+  describe('Hybrid Sandwich Engine & Deflate Stream Compression', () => {
+    it('harus membangun Hybrid Sandwich PDF lebih kecil dari file besar sambil mempertahankan teks tak kasat mata (selectable)', async () => {
+      const sharp = (await import('sharp')).default;
+      const tinyJpg = await sharp({
+        create: { width: 100, height: 140, channels: 3, background: { r: 255, g: 255, b: 255 } }
+      }).jpeg({ quality: 75 }).toBuffer();
+
+      const fakeLargeOriginal = new Uint8Array(500 * 1024); // 500 KB bloated file simulation
+      const result = await buildHybridSandwichPdf(
+        [
+          {
+            width: 595,
+            height: 842,
+            jpegBytes: new Uint8Array(tinyJpg),
+            textSpans: [
+              {
+                str: 'Curriculum Vitae - Budi Santoso 🚀',
+                width: 210,
+                height: 16,
+                transform: [16, 0, 0, 16, 50, 750],
+              },
+              {
+                str: 'Full Stack Engineer',
+                width: 120,
+                height: 12,
+                transform: [12, 0, 0, 12, 50, 725],
+              },
+            ],
+          },
+        ],
+        fakeLargeOriginal,
+        fakeLargeOriginal.length
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.isOptimized).toBe(false);
+      expect(result.finalSize).toBeLessThan(100 * 1024);
+      expect(result.textSpanCount).toBe(2);
+      expect(result.compressedBytes).toBeDefined();
+
+      // Verifikasi teks dapat diekstrak kembali oleh pdfjs-dist (ctrl+F / select / ATS)
+      const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const loadedDoc = await pdfjs.getDocument({ data: result.compressedBytes!.slice(0), verbosity: 0 }).promise;
+      expect(loadedDoc.numPages).toBe(1);
+      const page = await loadedDoc.getPage(1);
+      const tc = await page.getTextContent();
+      const extractedText = tc.items.map((i: any) => i.str || '').join(' ');
+      expect(extractedText).toContain('Curriculum Vitae');
+      expect(extractedText).toContain('Full Stack Engineer');
+    });
+
+    it('harus tetap mengembalikan file asli jika Hybrid Sandwich menghasilkan ukuran >= file asli', async () => {
+      const verySmallPdfPath = path.join(BERKAS_DIR, 'pdf_sangat_kecil.pdf');
+      if (fs.existsSync(verySmallPdfPath)) {
+        const sharp = (await import('sharp')).default;
+        const tinyJpg = await sharp({
+          create: { width: 50, height: 50, channels: 3, background: { r: 255, g: 255, b: 255 } }
+        }).jpeg({ quality: 80 }).toBuffer();
+
+        const fileBuf = fs.readFileSync(verySmallPdfPath);
+        const result = await buildHybridSandwichPdf(
+          [{ width: 595, height: 842, jpegBytes: new Uint8Array(tinyJpg), textSpans: [] }],
+          new Uint8Array(fileBuf),
+          fileBuf.length
+        );
+        expect(result.success).toBe(true);
+        expect(result.isOptimized).toBe(true);
+        expect(result.finalSize).toBe(fileBuf.length);
+      }
+    });
+
+    it('harus mengompresi stream PDF yang belum terkompresi di mode deflate lossless', async () => {
+      const doc = await PDFDocument.create();
+      const page = doc.addPage([400, 400]);
+      // Draw lots of repeated lines to make an uncompressed stream > 64 bytes
+      for (let i = 0; i < 40; i++) {
+        page.drawText('Repeated compressible PDF content stream line ' + i, { x: 20, y: 380 - i * 8, size: 8 });
+      }
+      // Save with useObjectStreams: false so content stream stays raw/unfiltered if possible or inspect savings
+      const rawBytes = await doc.save({ useObjectStreams: false });
+      const arrayBuf = rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+      const res = await processPdfCompression(arrayBuf, rawBytes.length, 'deflate');
+      expect(res.success).toBe(true);
+      expect(res.finalSize).toBeLessThanOrEqual(rawBytes.length);
     });
   });
 });

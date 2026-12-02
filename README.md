@@ -108,3 +108,4 @@ Hasil build yang siap di-deploy akan berada di direktori `dist/`.
 ## 📄 Lisensi
 
 Hak Cipta © 2026 Allaround. Seluruh hak cipta dilindungi undang-undang.
+

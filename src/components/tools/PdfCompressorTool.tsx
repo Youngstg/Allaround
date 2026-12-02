@@ -1,24 +1,36 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { 
-  UploadCloud, FileCheck, Download, Sparkles, 
-  CheckCircle2, RefreshCw, AlertCircle, Info 
+import {
+  UploadCloud, FileCheck, Download, Sparkles,
+  CheckCircle2, RefreshCw, AlertCircle, Info
 } from 'lucide-react';
-import { MAX_PDF_SIZE_BYTES, processPdfCompression } from '../../utils/pdf-logic';
+import {
+  MAX_PDF_SIZE_BYTES,
+  PdfCompressionResult,
+  buildHybridSandwichPdf,
+  processPdfCompression,
+  validatePdfDocument,
+} from '../../utils/pdf-logic';
+import {
+  HybridQualityPreset,
+  renderPdfPagesForHybrid,
+} from '../../utils/pdf-hybrid-renderer';
 
 export const PdfCompressorTool: React.FC = () => {
   const [file, setFile] = useState<File | null>(null);
   const [compressionMode, setCompressionMode] = useState<'hybrid' | 'deflate'>('hybrid');
+  const [hybridPreset, setHybridPreset] = useState<HybridQualityPreset>('balanced');
   const [isProcessing, setIsProcessing] = useState(false);
   const [resultBytes, setResultBytes] = useState<Uint8Array | null>(null);
   const [resultSize, setResultSize] = useState<number | null>(null);
   const [isOptimized, setIsOptimized] = useState<boolean>(false);
+  const [textSpanCount, setTextSpanCount] = useState<number | null>(null);
+  const [modeUsed, setModeUsed] = useState<'hybrid' | 'deflate' | null>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
 
   const workerRef = useRef<Worker | null>(null);
 
   useEffect(() => {
-    // Initialize Web Worker if supported
     if (typeof Worker !== 'undefined') {
       try {
         workerRef.current = new Worker(
@@ -42,21 +54,25 @@ export const PdfCompressorTool: React.FC = () => {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   };
 
-  const validateAndSelectFile = (selected: File) => {
-    setErrorMessage('');
+  const resetResults = () => {
     setResultBytes(null);
     setResultSize(null);
     setIsOptimized(false);
+    setTextSpanCount(null);
+    setModeUsed(null);
     setStatusMessage('');
+  };
 
-    // 1. Validate file extension or MIME type
+  const validateAndSelectFile = (selected: File) => {
+    setErrorMessage('');
+    resetResults();
+
     if (!selected.name.toLowerCase().endsWith('.pdf') && selected.type !== 'application/pdf') {
       setErrorMessage('File ini bukan dokumen PDF yang valid. Silakan pilih file dengan ekstensi .pdf');
       setFile(null);
       return;
     }
 
-    // 2. Validate max size (25 MB)
     if (selected.size > MAX_PDF_SIZE_BYTES) {
       setErrorMessage('Ukuran file melebihi batas maksimal 25 MB. Silakan pilih dokumen yang lebih kecil.');
       setFile(null);
@@ -79,73 +95,138 @@ export const PdfCompressorTool: React.FC = () => {
     }
   };
 
+  const runWorkerTask = (payload: Record<string, unknown>): Promise<PdfCompressionResult> => {
+    return new Promise((resolve, reject) => {
+      const worker = workerRef.current;
+      if (!worker) {
+        reject(new Error('Worker unavailable'));
+        return;
+      }
+
+      const taskId = `${Date.now()}_${Math.random()}`;
+      const handleMessage = (e: MessageEvent) => {
+        if (e.data.id !== taskId) return;
+        cleanup();
+        resolve(e.data as PdfCompressionResult);
+      };
+      const handleError = (err: ErrorEvent) => {
+        cleanup();
+        reject(new Error(err.message || 'Web Worker error'));
+      };
+      const cleanup = () => {
+        worker.removeEventListener('message', handleMessage);
+        worker.removeEventListener('error', handleError);
+      };
+
+      worker.addEventListener('message', handleMessage);
+      worker.addEventListener('error', handleError);
+      worker.postMessage({ id: taskId, ...payload });
+    });
+  };
+
+  const applyResult = (result: PdfCompressionResult) => {
+    if (!result.success) {
+      setErrorMessage(result.error || 'Gagal memproses file PDF.');
+      resetResults();
+      return;
+    }
+
+    setResultBytes(result.compressedBytes || null);
+    setResultSize(result.finalSize ?? null);
+    setIsOptimized(Boolean(result.isOptimized));
+    setTextSpanCount(result.textSpanCount ?? null);
+    setModeUsed(result.modeUsed || compressionMode);
+    setStatusMessage(result.message || 'Selesai!');
+  };
+
   const compressPdf = async () => {
     if (!file) return;
     setIsProcessing(true);
     setErrorMessage('');
-    setStatusMessage('Membaca struktur PDF...');
+    resetResults();
+    setStatusMessage('Memvalidasi struktur PDF...');
 
     try {
       const arrayBuffer = await file.arrayBuffer();
+      const originalBytes = new Uint8Array(arrayBuffer).slice(0);
 
-      // Use Web Worker if available, otherwise direct execution
-      if (workerRef.current) {
-        const currentWorker = workerRef.current;
-        const taskId = `${Date.now()}_${Math.random()}`;
-
-        currentWorker.onmessage = (e: MessageEvent) => {
-          if (e.data.id !== taskId) return;
-          setIsProcessing(false);
-
-          if (!e.data.success) {
-            setErrorMessage(e.data.error || 'Gagal memproses file PDF.');
-            setResultBytes(null);
-            setResultSize(null);
-            setStatusMessage('');
-            return;
-          }
-
-          setResultBytes(e.data.compressedBytes);
-          setResultSize(e.data.finalSize);
-          setIsOptimized(Boolean(e.data.isOptimized));
-          setStatusMessage(e.data.message || 'Selesai!');
-        };
-
-        currentWorker.onerror = (err) => {
-          console.error('Worker error:', err);
-          setIsProcessing(false);
-          setErrorMessage('Terjadi kesalahan pada Web Worker saat memproses PDF.');
-        };
-
-        setStatusMessage('Mengompresi PDF di background thread (Web Worker)...');
-        currentWorker.postMessage({
-          id: taskId,
-          arrayBuffer,
-          originalSize: file.size,
-          compressionMode,
-        });
-      } else {
-        // Direct execution fallback
-        const result = await processPdfCompression(arrayBuffer, file.size, compressionMode);
+      // Strict validation upfront (size, %PDF- header, encryption, corrupt pages)
+      const docCheck = await validatePdfDocument(originalBytes, file.size);
+      if (!docCheck.valid) {
         setIsProcessing(false);
+        setErrorMessage(docCheck.error || 'File PDF tidak valid.');
+        setStatusMessage('');
+        return;
+      }
 
-        if (!result.success) {
-          setErrorMessage(result.error || 'Gagal memproses file PDF.');
-          setResultBytes(null);
-          setResultSize(null);
-          setStatusMessage('');
-          return;
+      if (compressionMode === 'deflate') {
+        setStatusMessage('Mengoptimalkan struktur & stream PDF di Web Worker...');
+        const bufferCopy = originalBytes.buffer.slice(
+          originalBytes.byteOffset,
+          originalBytes.byteOffset + originalBytes.byteLength
+        );
+
+        let result: PdfCompressionResult;
+        if (workerRef.current) {
+          result = await runWorkerTask({
+            type: 'deflate',
+            arrayBuffer: bufferCopy,
+            originalSize: file.size,
+            compressionMode: 'deflate',
+          });
+        } else {
+          result = await processPdfCompression(bufferCopy, file.size, 'deflate');
         }
 
-        setResultBytes(result.compressedBytes || null);
-        setResultSize(result.finalSize || null);
-        setIsOptimized(Boolean(result.isOptimized));
-        setStatusMessage(result.message || 'Selesai!');
+        setIsProcessing(false);
+        applyResult(result);
+        return;
       }
+
+      // Hybrid Sandwich Engine: render pages + extract selectable text layer + assemble in Web Worker
+      let activePreset: HybridQualityPreset = hybridPreset;
+      let pagesData = await renderPdfPagesForHybrid(
+        originalBytes,
+        activePreset,
+        (curr, total) => setStatusMessage(`Merender & mengekstrak teks halaman ${curr} dari ${total}...`)
+      );
+
+      setStatusMessage('Menyusun dokumen Hybrid Sandwich di Web Worker...');
+      let result: PdfCompressionResult = workerRef.current
+        ? await runWorkerTask({
+            type: 'hybrid-assemble',
+            pagesData,
+            originalBytes,
+            originalSize: file.size,
+          })
+        : await buildHybridSandwichPdf(pagesData, originalBytes, file.size);
+
+      // If balanced/high didn't reduce size on a heavy/scanned PDF (> 50 KB), auto-try compact preset
+      if (result.success && result.isOptimized && activePreset !== 'compact' && file.size > 50 * 1024) {
+        activePreset = 'compact';
+        setStatusMessage('Mengoptimalkan ulang ke mode Ekstra Kecil agar ukuran berkurang...');
+        pagesData = await renderPdfPagesForHybrid(
+          originalBytes,
+          activePreset,
+          (curr, total) => setStatusMessage(`Mengompresi ulang halaman ${curr} dari ${total}...`)
+        );
+        result = workerRef.current
+          ? await runWorkerTask({
+              type: 'hybrid-assemble',
+              pagesData,
+              originalBytes,
+              originalSize: file.size,
+            })
+          : await buildHybridSandwichPdf(pagesData, originalBytes, file.size);
+      }
+
+      setIsProcessing(false);
+      applyResult(result);
     } catch (err: any) {
       console.error(err);
       setIsProcessing(false);
       setErrorMessage('Terjadi kesalahan saat memproses PDF: ' + (err?.message || 'Gagal memproses.'));
+      setStatusMessage('');
     }
   };
 
@@ -211,7 +292,7 @@ export const PdfCompressorTool: React.FC = () => {
         }}>
           <AlertCircle size={20} style={{ flexShrink: 0, marginTop: '2px' }} />
           <div style={{ flex: 1, fontWeight: 500 }}>{errorMessage}</div>
-          <button 
+          <button
             onClick={() => setErrorMessage('')}
             style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#991B1B', fontWeight: 700 }}
             aria-label="Tutup error"
@@ -237,8 +318,8 @@ export const PdfCompressorTool: React.FC = () => {
           marginBottom: '24px',
         }}
       >
-        <input 
-          type="file" 
+        <input
+          type="file"
           accept=".pdf,application/pdf"
           onChange={handleFileChange}
           style={{
@@ -298,7 +379,7 @@ export const PdfCompressorTool: React.FC = () => {
         </h3>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
-          <div 
+          <div
             onClick={() => setCompressionMode('hybrid')}
             style={{
               padding: '16px',
@@ -316,11 +397,11 @@ export const PdfCompressorTool: React.FC = () => {
               {compressionMode === 'hybrid' && <CheckCircle2 size={16} color="var(--cat-pdf-dark)" />}
             </div>
             <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.4 }}>
-              Direkomendasikan untuk CV: mempertahankan layer teks 100% bisa diselect dan dicopy.
+              Mengompresi gambar/kurva berat hingga hemat besar, dengan overlay layer teks agar tetap bisa diselect dan dicopy.
             </p>
           </div>
 
-          <div 
+          <div
             onClick={() => setCompressionMode('deflate')}
             style={{
               padding: '16px',
@@ -338,10 +419,44 @@ export const PdfCompressorTool: React.FC = () => {
               {compressionMode === 'deflate' && <CheckCircle2 size={16} color="var(--cat-pdf-dark)" />}
             </div>
             <p style={{ fontSize: '12px', color: 'var(--color-text-secondary)', lineHeight: 1.4 }}>
-              Kompresi struktur internal dokumen tanpa mengubah lapisan visual.
+              Kompresi struktur internal, metadata, dan stream tak terkompresi tanpa mengubah kualitas visual asli.
             </p>
           </div>
         </div>
+
+        {/* Hybrid Quality Level Selector */}
+        {compressionMode === 'hybrid' && (
+          <div style={{ marginTop: '16px', paddingTop: '14px', borderTop: '1px solid var(--color-border)' }}>
+            <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--color-text-secondary)', marginBottom: '8px' }}>
+              Tingkat Kompresi Visual:
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+              {([
+                { id: 'compact', label: 'Ekstra Kecil (< 1 MB)' },
+                { id: 'balanced', label: 'Seimbang (150 DPI)' },
+                { id: 'high', label: 'Tajam (180 DPI)' },
+              ] as const).map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => setHybridPreset(preset.id)}
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: '100px',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: hybridPreset === preset.id ? '1.5px solid var(--cat-pdf-dark)' : '1px solid var(--color-border)',
+                    background: hybridPreset === preset.id ? 'var(--cat-pdf-light)' : 'var(--color-bg-surface)',
+                    color: hybridPreset === preset.id ? 'var(--cat-pdf-dark)' : 'var(--color-text-secondary)',
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Action Button */}
         <div style={{ marginTop: '24px', display: 'flex', justifyContent: 'center' }}>
@@ -361,7 +476,7 @@ export const PdfCompressorTool: React.FC = () => {
             {isProcessing ? (
               <>
                 <RefreshCw size={17} className="animate-spin" />
-                <span>Memproses di Web Worker...</span>
+                <span>Sedang Mengompresi...</span>
               </>
             ) : (
               <>
@@ -391,7 +506,6 @@ export const PdfCompressorTool: React.FC = () => {
             <span>{isOptimized ? 'Pemeriksaan Selesai' : 'Kompresi Berhasil Dilakukan'}</span>
           </div>
 
-          {/* If file already optimal banner */}
           {isOptimized && (
             <div style={{
               display: 'flex',
@@ -448,7 +562,13 @@ export const PdfCompressorTool: React.FC = () => {
             fontWeight: 500,
           }}>
             <CheckCircle2 size={16} />
-            <span>Teks tetap bisa diselect, dicopy, dan dicari secara utuh.</span>
+            <span>
+              {modeUsed === 'deflate' || isOptimized
+                ? 'Teks tetap bisa diselect, dicopy, dan dicari secara utuh.'
+                : textSpanCount && textSpanCount > 0
+                  ? `Teks tetap bisa diselect, dicopy, dan dicari (${textSpanCount} segmen teks dipertahankan).`
+                  : 'Dokumen berbasis gambar berhasil dikompresi dengan ketajaman tetap terjaga.'}
+            </span>
           </div>
 
           <button
@@ -462,8 +582,8 @@ export const PdfCompressorTool: React.FC = () => {
           >
             <Download size={18} />
             <span>
-              {isOptimized 
-                ? `Unduh Berkas Asli (${formatSize(resultSize)})` 
+              {isOptimized
+                ? `Unduh Berkas Asli (${formatSize(resultSize)})`
                 : `Unduh File PDF Terkompres (${formatSize(resultSize)})`}
             </span>
           </button>
